@@ -1,6 +1,6 @@
 # Ecommerce Multivendor System - Backend API
 
-A production-ready, highly modular RESTful backend platform for a multi-vendor e-commerce marketplace built with **Spring Boot 3.x**, following **Clean Architecture** and **CQRS (Command Query Responsibility Segregation)** principles.
+A production-ready, highly modular RESTful backend platform for a multi-vendor e-commerce marketplace built with **Spring Boot 3.x**, following **Clean Architecture** and **CQRS (Command Query Responsibility Segregation)** principles, and enhanced with an **AI Shopping Assistant (LLM + RAG)**.
 
 ---
 
@@ -10,14 +10,16 @@ A production-ready, highly modular RESTful backend platform for a multi-vendor e
 |---|---|---|
 | **Language** | Java 17 | LTS version |
 | **Framework** | Spring Boot 3.2.x | Core backend framework |
-| **Security & Auth** | Spring Security 6, JJWT | Dual auth: HttpOnly Cookie (`jwt`) & Bearer Token |
+| **Security & Auth** | Spring Security 6, JJWT | Dual auth: HttpOnly Cookie (`accessToken`) & Bearer Token |
 | **Database** | MySQL 8.x | Relational database (InnoDB) |
-| **Caching & Session** | Redis 7.x | Token blacklist, caching, atomic operations |
+| **Caching & Session** | Redis 7.x | Token blacklist, stock Lua scripts, guest chat memory (24h TTL) |
+| **AI & RAG Engine** | Spring AI (`1.0.0-M1`) | Decoupled Chat LLM (`Gemini 2.5 Flash` / `Ollama Llama3`) & Embedding (`nomic-embed-text` / Gemini) |
+| **Vector Database** | Chroma DB (`0.5.x`) | Semantic search across active products and categories |
 | **ORM / Persistence** | Spring Data JPA / Hibernate | Repository & Adapter pattern |
 | **Build & Dependency** | Apache Maven | Project build tool |
-| **Testing** | JUnit 5, Mockito, AssertJ | 175+ Unit tests (100% pass rate) |
+| **Testing** | JUnit 5, Mockito, AssertJ | Comprehensive Unit tests across application & infrastructure layers |
 | **Integration Testing** | Testcontainers | Real MySQL Docker container testing |
-| **API Testing** | Postman | Automated Postman collection runner with tests |
+| **API Testing** | Postman | End-to-end Postman collection with automated assertions |
 
 ---
 
@@ -28,22 +30,25 @@ The application adopts **Clean Architecture** combined with **CQRS-lite** to dec
 ```
 src/main/java/com/abs/app/
 ├── presentation/controller/   <- HTTP REST Controllers (Thin presentation layer)
-│   ├── admin/                 <- Admin endpoints (reports, users, categories, banners, deals, sellers)
+│   ├── admin/                 <- Admin endpoints (reports, users, categories, banners, deals, sellers, ai sync)
 │   ├── auth/                  <- Authentication & password management
+│   ├── chat/                  <- AI shopping assistant (hybrid guest/user chat, sessions, guest migration)
 │   ├── publicapi/             <- Public endpoints (home data, products, categories, reviews)
 │   ├── seller/                <- Seller portal (profile, products, orders, reports)
 │   └── user/                  <- Customer portal (cart, orders, addresses, info, reviews, wishlist)
-├── application/               <- Use Case layer (CQRS commands, queries, handlers, DTOs)
-├── domain/                    <- Core Business domain (Entities, Enums, Domain Services, Repository Ports)
-├── infrastructure/            <- Adapters (JPA implementations, Mappers, Security, File storage)
-└── common/                    <- Cross-cutting concerns (Constants, Exceptions, Response wrappers)
+├── application/               <- Use Case layer (CQRS commands, queries, handlers, feature-scoped DTOs)
+├── domain/                    <- Core Business domain (Entities, Enums, Domain Models, Services & Ports)
+├── infrastructure/            <- Adapters (AI providers, Vector Search, Redis memory, JPA, Mappers, Security)
+├── config/                    <- Spring Boot configurations (Security, Redis Lua scripts, WebMVC, AI/Chroma)
+└── common/                    <- Cross-cutting concerns (Constants, Exceptions, Response wrappers, Utils)
 ```
 
 ### Architectural Principles Enforced:
-1. **CQRS (Command Query Responsibility Segregation):** Dedicated Command and Query objects with separate Handlers.
+1. **CQRS (Command Query Responsibility Segregation):** Dedicated Command and Query objects with separate Handlers per feature (`command/`, `query/`, `dto/`).
 2. **Zero Magic Strings:** All system messages, error texts, and validation messages reside in centralized `Constant` classes.
-3. **Clean DTOs:** Every DTO represents a distinct business slice (e.g. `SellerOwnerDto`, `SellerBusinessDto`, `SellerBankDto`, `SellerPickupAddressDto`). No manual constructors when Lombok annotations are used.
-4. **Platform Safety:** Strict domain service barriers preventing inactive sellers from participating in marketplace transactions.
+3. **Clean DTOs:** Every DTO represents a distinct business slice (e.g. `SellerOwnerDto`, `SellerBusinessDto`, `ProductCardDto`, `CategoryCardDto`). No manual constructors when Lombok annotations are used.
+4. **Strict Dependency Rule (Ports & Adapters):** `domain/` defines pure interfaces (`AiChatService`, `AiSearchService`, `AiDataSyncService`, `ChatMemoryService`, `ChatPromptService`) and `domain/model/` value objects; `infrastructure/` owns external API clients, Spring AI / Chroma integrations, Redis adapters, and mappers (`ChatMapper`, `VectorDocumentMapper`).
+5. **Platform Safety:** Strict domain service barriers preventing inactive sellers from participating in marketplace transactions or AI recommendations.
 
 ---
 
@@ -64,7 +69,7 @@ For detailed request payloads, validation annotations, and response schemas, ref
 | `POST` | `/api/auth/forgot-password` | Send password reset token to email | Public |
 | `POST` | `/api/auth/reset-password` | Set new password with reset token | Public |
 | `POST` | `/api/auth/refresh-token` | Rotate and refresh access token | Public (Cookie) |
-| `POST` | `/api/auth/logout` | Logout current session | Authenticated |
+| `POST` | `/api/auth/logout` | Logout current session | Public |
 | `POST` | `/api/auth/logout-all` | Invalidate all active sessions via Redis | Authenticated |
 
 ### 2. Admin Portal (`/api/admin/...`)
@@ -95,6 +100,9 @@ For detailed request payloads, validation annotations, and response schemas, ref
 | | `GET` | `/api/admin/sellers/{sellerId}/report` | Standalone seller financial and order metrics |
 | | `GET` | `/api/admin/sellers/{sellerId}/products` | Inspect all products belonging to a seller |
 | | `PATCH` | `/api/admin/sellers/{sellerId}/status` | Approve KYC (`ACTIVE`), suspend (`SUSPENDED`), reactivate (`ACTIVE`), ban (`BANNED`) |
+| **AI Knowledge Sync** | `POST` | `/api/admin/ai/sync-all` | Sync active in-stock products and categories into Vector Store |
+| | `POST` | `/api/admin/ai/sync-products` | Sync active in-stock products into Vector Store |
+| | `POST` | `/api/admin/ai/sync-categories` | Sync categories into Vector Store |
 
 ### 3. Seller Portal (`/api/seller/...`)
 | Group | Method | Endpoint | Description | Access |
@@ -153,6 +161,15 @@ For detailed request payloads, validation annotations, and response schemas, ref
 | `GET` | `/api/public/categories/{id}` | Category detail |
 | `GET` | `/api/public/reviews/product/{productId}` | Public product reviews and ratings |
 
+### 6. AI Shopping Assistant (`/api/chat`)
+| Method | Endpoint | Description | Access |
+|---|---|---|---|
+| `POST` | `/api/chat` | Send message to AI shopping assistant; returns advice text, `ProductCardDto`, `CategoryCardDto`, and `quickReplies` | Public / Hybrid (Guest -> Redis, User -> MySQL) |
+| `GET` | `/api/chat/sessions` | List saved chat sessions of current user ordered by latest activity | Authenticated |
+| `GET` | `/api/chat/sessions/{sessionId}/messages` | Get paged message history (`page`, `limit`) for a user-owned session | Authenticated |
+| `POST` | `/api/chat/migrate` | Migrate guest conversation history from Redis (`guestSessionId`) into MySQL after login/register | Authenticated |
+| `DELETE` | `/api/chat/sessions/{sessionId}` | Delete a user-owned chat session and its messages | Authenticated |
+
 ---
 
 ## ⚙️ Key Business Rules & Workflows
@@ -170,6 +187,11 @@ For detailed request payloads, validation annotations, and response schemas, ref
    - Registration creates a seller with `PENDING_VERIFICATION` (user has role `CUSTOMER`).
    - Admin approves KYC (`ACTIVE`) -> User is automatically granted `ROLE_SELLER`.
    - If Admin suspends (`SUSPENDED`) or bans (`BANNED`) the seller -> `ROLE_SELLER` is automatically revoked, protecting the platform.
+5. **AI Chatbot RAG, Real-Time Source-of-Truth & Dual Memory:**
+   - **Least-Privilege Data Boundary:** Only active products (`Seller.status = ACTIVE` with SKU stock > 0) and categories are embedded into Chroma DB. Sensitive tables (`users`, `orders`, `transactions`, `bank_details`) are strictly excluded.
+   - **Real-Time Backend Source-of-Truth:** Vector search filters independently across products and categories to retrieve candidate IDs; the backend always hydrates `ProductCardDto` directly from live MySQL records (`findAllByIdIn`) to ensure accurate real-time prices/stocks and drops any unavailable or suspended-seller items.
+   - **Dual Chat Storage & Migration:** Guest chats persist in Redis (`chat:guest:{guestSessionId}`, 24h TTL, 6-message sliding window) and migrate seamlessly to MySQL (`chat_sessions`, `chat_messages`) via `POST /api/chat/migrate` when the customer logs in or registers.
+   - **Prompt Injection Defense:** Externalized prompt templates (`src/main/resources/prompts/chatbot-system-prompt.st`) isolate retrieved context and user queries inside XML delimiters (`<system_instructions>`, `<rag_context>`).
 
 ---
 
@@ -177,24 +199,43 @@ For detailed request payloads, validation annotations, and response schemas, ref
 
 ### Prerequisites
 - JDK 17+
-- MySQL 8.x
-- Redis 7.x
+- Docker & Docker Compose (for MySQL 8.4, Redis 7, Chroma DB 0.5.23)
 - Maven 3.8+
+- Ollama (local `nomic-embed-text` / `llama3:8b`) and/or a Google Gemini API Key
+
+### Infrastructure Startup
+Start MySQL (`3307`), Redis (`6379`), and Chroma DB (`8000`) via Docker Compose:
+```bash
+docker compose up -d
+```
 
 ### Environment Configuration
-Configure environment variables in `.env` or `src/main/resources/application-local.yml`:
+Copy `.env.example` to `.env` and configure your credentials:
 
 ```env
 SERVER_PORT=8080
-DB_URL=jdbc:mysql://localhost:3306/ecommerce_db?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=UTF-8
+DB_URL=jdbc:mysql://localhost:3307/ecommerce-db?createDatabaseIfNotExist=true
 DB_USERNAME=root
 DB_PASSWORD=your_mysql_password
+security.jwt.secret=your_jwt_secret_at_least_32_bytes_long
+security.jwt.reset-secret=your_reset_secret_at_least_32_bytes_long
 REDIS_HOST=localhost
 REDIS_PORT=6379
-JWT_SECRET=your-secure-jwt-secret-key-minimum-256-bits-long
 SPRING_MAIL_HOST=smtp.gmail.com
 SPRING_MAIL_USERNAME=your-email@gmail.com
 SPRING_MAIL_PASSWORD=your-google-app-password
+
+# AI Providers (gemini | ollama)
+AI_CHAT_PROVIDER=gemini
+AI_EMBEDDING_PROVIDER=ollama
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_EMBED_MODEL=text-embedding-004
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_CHAT_MODEL=llama3:8b
+OLLAMA_EMBED_MODEL=nomic-embed-text
+CHROMA_HOST=http://localhost
+CHROMA_PORT=8000
 ```
 
 ### Build & Run
@@ -210,6 +251,6 @@ mvn spring-boot:run
 
 ## 🧪 Testing & Verification
 
-- **Unit Tests:** 175 tests with JUnit 5 & Mockito covering commands, queries, and business rules (`100% PASS`).
-- **Postman Collection:** Ready-to-run collection at [`docs/postman/Ecommerce-Multivendor.postman_collection.json`](docs/postman/Ecommerce-Multivendor.postman_collection.json) with automated assertion scripts.
+- **Unit Tests:** Run `mvn test -Dtest="com.abs.app.unit.**"` (JUnit 5 & Mockito covering commands, queries, AI RAG services, mappers, controllers, and business rules).
+- **Postman Collection:** Ready-to-run collection at [`docs/postman/Ecommerce-Multivendor.postman_collection.json`](docs/postman/Ecommerce-Multivendor.postman_collection.json) with end-to-end automated assertion scripts (including `admin/ai` and `chat` flows).
 - **API Documentation:** Comprehensive Frontend specification in [`docs/api_endpoints.md`](docs/api_endpoints.md).
