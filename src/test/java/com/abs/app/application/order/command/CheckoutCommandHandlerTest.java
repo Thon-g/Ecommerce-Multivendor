@@ -2,12 +2,14 @@ package com.abs.app.application.order.command;
 
 import com.abs.app.application.order.dto.PaymentOrderResponseDto;
 import com.abs.app.common.exception.BusinessException;
+import com.abs.app.common.exception.DuplicateResourceException;
 import com.abs.app.common.exception.OutOfStockException;
 import com.abs.app.application.category.CategoryService;
 import com.abs.app.domain.entity.*;
 import com.abs.app.domain.entity.enums.PaymentOrderStatus;
 import com.abs.app.domain.repository.*;
 import com.abs.app.domain.service.CartValidationService;
+import com.abs.app.domain.service.CheckoutLockService;
 import com.abs.app.domain.service.StockCacheService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -45,6 +47,8 @@ class CheckoutCommandHandlerTest {
     private StockCacheService stockCacheService;
     @Mock
     private CartValidationService cartValidationService;
+    @Mock
+    private CheckoutLockService checkoutLockService;
 
     @InjectMocks
     private CheckoutCommandHandler checkoutCommandHandler;
@@ -91,13 +95,15 @@ class CheckoutCommandHandlerTest {
         cart = new Cart();
         cart.setUser(user);
         cart.setCartItems(new HashSet<>(Collections.singletonList(cartItem)));
+
+        lenient().when(checkoutLockService.tryLockUserCheckout(any())).thenReturn("lock-token-1");
     }
 
     @Test
     void handle_Success_RedisDeductsStock_ShouldCreateOrderAndPaymentOrder() {
         CheckoutCommand command = new CheckoutCommand("user-1", 1L);
 
-        when(cartRepository.findByUserId("user-1")).thenReturn(Optional.of(cart));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
         when(addressRepository.findById(1L)).thenReturn(Optional.of(address));
         when(stockCacheService.deductStock(1L, 2, 10)).thenReturn(1L);
         when(productSkuRepository.deductStock(1L, 2)).thenReturn(1);
@@ -133,7 +139,7 @@ class CheckoutCommandHandlerTest {
     void handle_RedisOutOfStock_ShouldThrowException_WithoutTouchingDB() {
         CheckoutCommand command = new CheckoutCommand("user-1", 1L);
 
-        when(cartRepository.findByUserId("user-1")).thenReturn(Optional.of(cart));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
         when(addressRepository.findById(1L)).thenReturn(Optional.of(address));
         when(stockCacheService.deductStock(1L, 2, 10)).thenReturn(0L);
 
@@ -142,13 +148,14 @@ class CheckoutCommandHandlerTest {
         verify(productSkuRepository, never()).deductStock(anyLong(), anyInt());
         verify(orderRepository, never()).save(any(Order.class));
         verify(paymentOrderRepository, never()).save(any(PaymentOrder.class));
+        verify(checkoutLockService).releaseUserCheckoutLock("user-1", "lock-token-1");
     }
 
     @Test
     void handle_RedisFallback_ShouldUseDBDirectly() {
         CheckoutCommand command = new CheckoutCommand("user-1", 1L);
 
-        when(cartRepository.findByUserId("user-1")).thenReturn(Optional.of(cart));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
         when(addressRepository.findById(1L)).thenReturn(Optional.of(address));
         when(stockCacheService.deductStock(1L, 2, 10)).thenReturn(-1L);
         when(productSkuRepository.deductStock(1L, 2)).thenReturn(1);
@@ -171,7 +178,7 @@ class CheckoutCommandHandlerTest {
     void handle_DBFails_ShouldCompensateRedis() {
         CheckoutCommand command = new CheckoutCommand("user-1", 1L);
 
-        when(cartRepository.findByUserId("user-1")).thenReturn(Optional.of(cart));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
         when(addressRepository.findById(1L)).thenReturn(Optional.of(address));
         when(stockCacheService.deductStock(1L, 2, 10)).thenReturn(1L);
         when(productSkuRepository.deductStock(1L, 2)).thenReturn(0);
@@ -186,10 +193,21 @@ class CheckoutCommandHandlerTest {
         cart.getCartItems().clear();
         CheckoutCommand command = new CheckoutCommand("user-1", 1L);
 
-        when(cartRepository.findByUserId("user-1")).thenReturn(Optional.of(cart));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
 
         BusinessException exception = assertThrows(BusinessException.class, () -> checkoutCommandHandler.handle(command));
         assertEquals("Giỏ hàng của bạn đang trống, không thể thanh toán.", exception.getMessage());
+    }
+
+    @Test
+    void handle_ConcurrentUserCheckout_ShouldThrowDuplicateResourceException() {
+        CheckoutCommand command = new CheckoutCommand("user-1", 1L);
+        when(checkoutLockService.tryLockUserCheckout("user-1")).thenReturn(null);
+
+        assertThrows(DuplicateResourceException.class, () -> checkoutCommandHandler.handle(command));
+
+        verifyNoInteractions(cartRepository, orderRepository, paymentOrderRepository);
+        verify(checkoutLockService, never()).releaseUserCheckoutLock(anyString(), any());
     }
 }
 

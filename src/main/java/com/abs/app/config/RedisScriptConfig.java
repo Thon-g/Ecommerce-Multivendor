@@ -23,4 +23,17 @@ public class RedisScriptConfig {
         script.setResultType(Long.class);
         return script;
     }
+
+    @Bean
+    public DefaultRedisScript<Long> releaseLockScript() {
+        DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+        script.setScriptText(
+                "if redis.call('GET', KEYS[1]) == ARGV[1] then " +
+                "  return redis.call('DEL', KEYS[1]) " +
+                "end " +
+                "return 0"
+        );
+        script.setResultType(Long.class);
+        return script;
+    }
 }

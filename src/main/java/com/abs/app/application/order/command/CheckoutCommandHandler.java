@@ -1,10 +1,13 @@
 package com.abs.app.application.order.command;
 
+import com.abs.app.application.category.CategoryService;
 import com.abs.app.application.order.dto.PaymentOrderResponseDto;
 import com.abs.app.common.constant.CartConstant;
 import com.abs.app.common.constant.OrderConstant;
 import com.abs.app.common.exception.BusinessException;
+import com.abs.app.common.exception.DuplicateResourceException;
 import com.abs.app.common.exception.OutOfStockException;
+import com.abs.app.common.util.GenerateIdUtil;
 import com.abs.app.domain.entity.*;
 import com.abs.app.domain.entity.enums.OrderStatus;
 import com.abs.app.domain.entity.enums.PaymentMethod;
@@ -12,10 +15,9 @@ import com.abs.app.domain.entity.enums.PaymentOrderStatus;
 import com.abs.app.domain.entity.enums.PaymentStatus;
 import com.abs.app.domain.repository.*;
 import com.abs.app.domain.service.CartValidationService;
+import com.abs.app.domain.service.CheckoutLockService;
 import com.abs.app.domain.service.StockCacheService;
-import com.abs.app.application.category.CategoryService;
 import com.abs.app.infrastructure.mapper.OrderMapper;
-import com.abs.app.common.util.GenerateIdUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -37,10 +39,24 @@ public class CheckoutCommandHandler {
     private final CategoryService categoryService;
     private final StockCacheService stockCacheService;
     private final CartValidationService cartValidationService;
+    private final CheckoutLockService checkoutLockService;
 
     @Transactional
     public PaymentOrderResponseDto handle(CheckoutCommand command) {
-        Cart cart = cartRepository.findByUserId(command.getUserId())
+        String lockToken = checkoutLockService.tryLockUserCheckout(command.getUserId());
+        if (lockToken == null) {
+            throw new DuplicateResourceException(OrderConstant.CHECKOUT_IN_PROGRESS);
+        }
+
+        try {
+            return executeCheckout(command);
+        } finally {
+            checkoutLockService.releaseUserCheckoutLock(command.getUserId(), lockToken);
+        }
+    }
+
+    private PaymentOrderResponseDto executeCheckout(CheckoutCommand command) {
+        Cart cart = cartRepository.findByUserIdWithLock(command.getUserId())
                 .orElseThrow(() -> new BusinessException(CartConstant.CART_NOT_FOUND));
 
         if (cart.getCartItems() == null || cart.getCartItems().isEmpty()) {
@@ -64,7 +80,6 @@ public class CheckoutCommandHandler {
 
         Set<Order> createdOrders = new HashSet<>();
         Long totalPaymentAmount = 0L;
-
         List<Map.Entry<Long, Integer>> redisDeductedSkus = new ArrayList<>();
 
         try {
@@ -90,12 +105,10 @@ public class CheckoutCommandHandler {
                     int dbStock = cartItem.getSku().getQuantity();
 
                     long redisResult = stockCacheService.deductStock(skuId, qty, dbStock);
-
                     if (redisResult == 0) {
                         throw new OutOfStockException(
                                 String.format(OrderConstant.OUT_OF_STOCK, cartItem.getProduct().getTitle()));
                     }
-
                     if (redisResult == 1) {
                         redisDeductedSkus.add(Map.entry(skuId, qty));
                     }
@@ -106,12 +119,10 @@ public class CheckoutCommandHandler {
                                 String.format(OrderConstant.OUT_OF_STOCK, cartItem.getProduct().getTitle()));
                     }
 
-                    ProductSku sku = cartItem.getSku();
-
                     OrderItem orderItem = new OrderItem();
                     orderItem.setOrder(order);
                     orderItem.setProduct(cartItem.getProduct());
-                    orderItem.setSku(sku);
+                    orderItem.setSku(cartItem.getSku());
                     orderItem.setQuantity(qty);
                     orderItem.setMrpPrice(cartItem.getMrpPrice());
                     orderItem.setSellingPrice(cartItem.getSellingPrice());
