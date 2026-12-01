@@ -16,12 +16,16 @@ import com.abs.app.domain.entity.enums.PaymentStatus;
 import com.abs.app.domain.repository.*;
 import com.abs.app.domain.service.CartValidationService;
 import com.abs.app.domain.service.CheckoutLockService;
+import com.abs.app.domain.service.IdempotencyCacheService;
 import com.abs.app.domain.service.StockCacheService;
 import com.abs.app.infrastructure.mapper.OrderMapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -40,24 +44,46 @@ public class CheckoutCommandHandler {
     private final StockCacheService stockCacheService;
     private final CartValidationService cartValidationService;
     private final CheckoutLockService checkoutLockService;
+    private final IdempotencyCacheService idempotencyCacheService;
+    private final ObjectMapper objectMapper;
 
     @Transactional
     public PaymentOrderResponseDto handle(CheckoutCommand command) {
-        String lockToken = checkoutLockService.tryLockUserCheckout(command.getUserId());
+        String userId = command.getUserId();
+        String idempotencyKey = normalizeIdempotencyKey(command.getIdempotencyKey());
+
+        if (idempotencyKey != null) {
+            PaymentOrderResponseDto cached = getCachedIdempotentResponse(userId, idempotencyKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
+
+        String lockToken = checkoutLockService.tryLockUserCheckout(userId);
         if (lockToken == null) {
             throw new DuplicateResourceException(OrderConstant.CHECKOUT_IN_PROGRESS);
         }
 
         try {
-            return executeCheckout(command);
+            return executeCheckout(command, idempotencyKey);
         } finally {
-            checkoutLockService.releaseUserCheckoutLock(command.getUserId(), lockToken);
+            checkoutLockService.releaseUserCheckoutLock(userId, lockToken);
         }
     }
 
-    private PaymentOrderResponseDto executeCheckout(CheckoutCommand command) {
-        Cart cart = cartRepository.findByUserIdWithLock(command.getUserId())
+    private PaymentOrderResponseDto executeCheckout(CheckoutCommand command, String idempotencyKey) {
+        String userId = command.getUserId();
+        Cart cart = cartRepository.findByUserIdWithLock(userId)
                 .orElseThrow(() -> new BusinessException(CartConstant.CART_NOT_FOUND));
+
+        if (idempotencyKey != null) {
+            Optional<PaymentOrder> existingPayment = paymentOrderRepository.findByUserIdAndIdempotencyKey(userId, idempotencyKey);
+            if (existingPayment.isPresent()) {
+                PaymentOrderResponseDto existingDto = OrderMapper.toPaymentOrderResponseDto(existingPayment.get());
+                cacheResponseAfterCommit(userId, idempotencyKey, existingDto);
+                return existingDto;
+            }
+        }
 
         if (cart.getCartItems() == null || cart.getCartItems().isEmpty()) {
             throw new BusinessException(OrderConstant.CART_EMPTY);
@@ -126,7 +152,7 @@ public class CheckoutCommandHandler {
                     orderItem.setQuantity(qty);
                     orderItem.setMrpPrice(cartItem.getMrpPrice());
                     orderItem.setSellingPrice(cartItem.getSellingPrice());
-                    orderItem.setUserId(command.getUserId());
+                    orderItem.setUserId(userId);
 
                     Double rate = categoryService.getCommissionRate(cartItem.getProduct().getCategory());
                     int platformFee = (int) ((cartItem.getSellingPrice() * qty) * (rate / 100));
@@ -161,6 +187,7 @@ public class CheckoutCommandHandler {
         paymentOrder.setOrders(createdOrders);
         paymentOrder.setPaymentMethod(PaymentMethod.CASH);
         paymentOrder.setStatus(PaymentOrderStatus.SUCCESS);
+        paymentOrder.setIdempotencyKey(idempotencyKey);
 
         paymentOrder = paymentOrderRepository.save(paymentOrder);
 
@@ -172,6 +199,58 @@ public class CheckoutCommandHandler {
         cart.setCouponCode(null);
         cartRepository.save(cart);
 
-        return OrderMapper.toPaymentOrderResponseDto(paymentOrder);
+        PaymentOrderResponseDto responseDto = OrderMapper.toPaymentOrderResponseDto(paymentOrder);
+        if (idempotencyKey != null) {
+            cacheResponseAfterCommit(userId, idempotencyKey, responseDto);
+        }
+        return responseDto;
+    }
+
+    private String normalizeIdempotencyKey(String rawKey) {
+        if (rawKey == null || rawKey.isBlank()) {
+            return null;
+        }
+        String trimmed = rawKey.trim();
+        if (trimmed.length() > 100) {
+            throw new IllegalArgumentException(OrderConstant.IDEMPOTENCY_KEY_TOO_LONG);
+        }
+        return trimmed;
+    }
+
+    private PaymentOrderResponseDto getCachedIdempotentResponse(String userId, String idempotencyKey) {
+        Optional<String> cachedJson = idempotencyCacheService.getCachedResponse(userId, idempotencyKey);
+        if (cachedJson.isEmpty()) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(cachedJson.get(), PaymentOrderResponseDto.class);
+        } catch (Exception e) {
+            log.warn("Failed to deserialize cached idempotent response for userId={}: {}", userId, e.getMessage());
+            return null;
+        }
+    }
+
+    private void cacheResponseAfterCommit(String userId, String idempotencyKey, PaymentOrderResponseDto dto) {
+        String json;
+        try {
+            json = objectMapper.writeValueAsString(dto);
+        } catch (Exception e) {
+            log.warn("Failed to serialize idempotent response for userId={}: {}", userId, e.getMessage());
+            return;
+        }
+        if (json == null || json.isBlank()) {
+            return;
+        }
+
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    idempotencyCacheService.cacheResponse(userId, idempotencyKey, json);
+                }
+            });
+        } else {
+            idempotencyCacheService.cacheResponse(userId, idempotencyKey, json);
+        }
     }
 }

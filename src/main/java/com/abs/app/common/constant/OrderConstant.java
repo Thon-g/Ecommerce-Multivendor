@@ -24,4 +24,5 @@ public class OrderConstant {
     public static final String ADDRESS_NOT_NULL = "Địa chỉ giao hàng không được để trống.";
     public static final String CHECKOUT_IN_PROGRESS = "Giao dịch thanh toán của bạn đang được xử lý, vui lòng không thao tác trùng lặp.";
     public static final String IDEMPOTENCY_CONFLICT = "Yêu cầu thanh toán này đang được xử lý, vui lòng đợi trong giây lát.";
+    public static final String IDEMPOTENCY_KEY_TOO_LONG = "Idempotency-Key không được vượt quá 100 ký tự.";
 }

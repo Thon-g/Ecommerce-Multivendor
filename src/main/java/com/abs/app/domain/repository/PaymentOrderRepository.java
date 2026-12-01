@@ -6,4 +6,5 @@ import java.util.Optional;
 public interface PaymentOrderRepository {
     PaymentOrder save(PaymentOrder paymentOrder);
     Optional<PaymentOrder> findById(Long id);
+    Optional<PaymentOrder> findByUserIdAndIdempotencyKey(String userId, String idempotencyKey);
 }
