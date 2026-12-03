@@ -20,6 +20,11 @@ public class CartRepositoryImpl implements CartRepository {
     }
 
     @Override
+    public Optional<Cart> findByUserIdWithLock(String userId) {
+        return cartJpaRepository.findByUserIdWithLock(userId);
+    }
+
+    @Override
     public Cart save(Cart cart) {
         return cartJpaRepository.save(cart);
     }

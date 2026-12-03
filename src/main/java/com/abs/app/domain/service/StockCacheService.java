@@ -24,8 +24,8 @@ public class StockCacheService {
         String key = buildKey(skuId);
 
         try {
-            if (Boolean.FALSE.equals(redisTemplate.hasKey(key))) {
-                redisTemplate.opsForValue().set(key, String.valueOf(dbStock));
+            Boolean initialized = redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(dbStock));
+            if (Boolean.TRUE.equals(initialized)) {
                 log.info("Lazy loaded stock for SKU {} into Redis: {}", skuId, dbStock);
             }
 

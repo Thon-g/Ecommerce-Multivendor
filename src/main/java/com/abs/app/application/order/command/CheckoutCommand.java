@@ -8,4 +8,9 @@ import lombok.Getter;
 public class CheckoutCommand {
     private String userId;
     private Long addressId;
+    private String idempotencyKey;
+
+    public CheckoutCommand(String userId, Long addressId) {
+        this(userId, addressId, null);
+    }
 }
