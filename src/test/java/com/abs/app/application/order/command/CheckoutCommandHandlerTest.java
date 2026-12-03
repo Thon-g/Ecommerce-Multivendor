@@ -305,5 +305,55 @@ class CheckoutCommandHandlerTest {
 
         verifyNoInteractions(idempotencyCacheService, checkoutLockService, cartRepository, orderRepository, paymentOrderRepository);
     }
+
+    @Test
+    void handle_WhenRedisLockUnavailable_ShouldFallbackToDbLockAndSucceed() {
+        CheckoutCommand command = new CheckoutCommand("user-1", 1L);
+
+        when(checkoutLockService.tryLockUserCheckout("user-1")).thenReturn("REDIS_UNAVAILABLE");
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
+        when(addressRepository.findById(1L)).thenReturn(Optional.of(address));
+        when(stockCacheService.deductStock(1L, 2, 10)).thenReturn(-1L);
+        when(productSkuRepository.deductStock(1L, 2)).thenReturn(1);
+        when(categoryService.getCommissionRate(any())).thenReturn(10.0);
+        when(paymentOrderRepository.save(any(PaymentOrder.class))).thenAnswer(i -> {
+            PaymentOrder po = i.getArgument(0);
+            po.setId(101L);
+            return po;
+        });
+
+        PaymentOrderResponseDto response = checkoutCommandHandler.handle(command);
+
+        assertNotNull(response);
+        assertEquals(101L, response.getId());
+        assertEquals(PaymentOrderStatus.SUCCESS, response.getStatus());
+        verify(cartRepository).findByUserIdWithLock("user-1");
+        verify(checkoutLockService).releaseUserCheckoutLock("user-1", "REDIS_UNAVAILABLE");
+    }
+
+    @Test
+    void handle_WhenIdempotencyCacheCorrupted_ShouldFallbackToDbRecord() {
+        CheckoutCommand command = new CheckoutCommand("user-1", 1L, "idem-key-corrupt");
+        PaymentOrder existingPaymentOrder = new PaymentOrder();
+        existingPaymentOrder.setId(55L);
+        existingPaymentOrder.setAmount(400L);
+        existingPaymentOrder.setStatus(PaymentOrderStatus.SUCCESS);
+        existingPaymentOrder.setIdempotencyKey("idem-key-corrupt");
+
+        when(idempotencyCacheService.getCachedResponse("user-1", "idem-key-corrupt"))
+                .thenReturn(Optional.of("{not-valid-json"));
+        when(cartRepository.findByUserIdWithLock("user-1")).thenReturn(Optional.of(cart));
+        when(paymentOrderRepository.findByUserIdAndIdempotencyKey("user-1", "idem-key-corrupt"))
+                .thenReturn(Optional.of(existingPaymentOrder));
+
+        PaymentOrderResponseDto result = checkoutCommandHandler.handle(command);
+
+        assertNotNull(result);
+        assertEquals(55L, result.getId());
+        assertEquals(400L, result.getAmount());
+        verify(productSkuRepository, never()).deductStock(anyLong(), anyInt());
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(checkoutLockService).releaseUserCheckoutLock("user-1", "lock-token-1");
+    }
 }
 
