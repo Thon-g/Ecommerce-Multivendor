@@ -27,9 +27,14 @@ public class OrderController {
 
     @PostMapping("/checkout")
     public ResponseEntity<ApiResponse<PaymentOrderResponseDto>> checkout(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKeyHeader,
             @Valid @RequestBody CheckoutRequestDto request) {
         String userId = SecurityUtils.getCurrentUserId();
-        CheckoutCommand command = new CheckoutCommand(userId, request.getAddressId());
+        String idempotencyKey = (idempotencyKeyHeader != null && !idempotencyKeyHeader.isBlank())
+                ? idempotencyKeyHeader
+                : request.getIdempotencyKey();
+
+        CheckoutCommand command = new CheckoutCommand(userId, request.getAddressId(), idempotencyKey);
         PaymentOrderResponseDto response = checkoutCommandHandler.handle(command);
 
         return ResponseEntity.ok(new ApiResponse<>(

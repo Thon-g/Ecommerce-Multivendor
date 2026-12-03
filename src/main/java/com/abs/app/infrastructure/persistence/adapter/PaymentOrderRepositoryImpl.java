@@ -23,4 +23,9 @@ public class PaymentOrderRepositoryImpl implements PaymentOrderRepository {
     public Optional<PaymentOrder> findById(Long id) {
         return jpaRepository.findById(id);
     }
+
+    @Override
+    public Optional<PaymentOrder> findByUserIdAndIdempotencyKey(String userId, String idempotencyKey) {
+        return jpaRepository.findByUser_UserIdAndIdempotencyKey(userId, idempotencyKey);
+    }
 }
